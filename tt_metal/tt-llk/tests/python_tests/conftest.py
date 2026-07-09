@@ -459,12 +459,17 @@ def _collapse_runtime_only_variants(items):
         items[:] = collapsed_items
 
 
-def pytest_ignore_collect(path, config):
-    if TestConfig.CHIP_ARCH == ChipArchitecture.QUASAR:
-        return False
-
-    collection_path = Path(str(path))
-    return "quasar" in collection_path.parts
+def pytest_ignore_collect(collection_path, config):
+    # Skip collecting the quasar/ dir on non-quasar arch — those tests are
+    # deselected there anyway, so there's no need to collect them.
+    # Return None (not False) when not ignoring so other ignore mechanisms
+    # (--ignore, norecursedirs, other hooks) are not short-circuited.
+    if (
+        TestConfig.CHIP_ARCH != ChipArchitecture.QUASAR
+        and "quasar" in collection_path.parts
+    ):
+        return True
+    return None
 
 
 def pytest_collection_modifyitems(config, items):
