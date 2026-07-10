@@ -53,6 +53,12 @@ on this move faster than, writing it as 4 × 512 B faces — bigger coalesced tr
 achieved DRAM bandwidth. Reader on NoC0, writer on NoC1 to overlap.
 **Gist:** on a DRAM-bound move, move whole pages and batch barriers; don't scatter sub-tile faces.
 
+## ⭐⭐ T2 — [`matmul_output_subblock`](matmul_output_subblock/README.md)
+**Concept:** matmul output-subblock size → per-subblock MATH↔PACK handshake amortization vs. DEST double-buffering.
+**Situation:** you wrote a tiled matmul that computes **one output tile per `tile_regs` acquire/commit/wait/release + pack** cycle (1×1 subblock), and wonder whether grouping tiles into a bigger output subblock is worth it.
+**Measured win:** the handshake amortization is real but **bounded and shape-dependent** (Wormhole/Blackhole, 1 core, sharded L1). With the FMAs removed (microbench) it is monotonic — a 4-tile `2×2` subblock is **1.58×** the 1×1 baseline. But in a full matmul it only helps when the contraction is short: at Kt=1 `2×2` is 1.39×, yet at **Kt=2 `2×2` is 0.84× (slower)** because filling the 4-tile fp32 DEST loses MATH↔PACK double-buffering — while the half-DEST `1×2`/`2×1` still win (1.08×). By Kt≥4 it is FMA-bound (~1.0×).
+**Gist:** group output tiles per DEST handshake, but **don't necessarily fill the accumulator** — leave headroom for MATH↔PACK overlap (a half-DEST `1×2`/`2×1` can beat a full-DEST `2×2`). The whole lever only matters for **short-K** matmuls (e.g. attention QKᵀ/PV, K≈2–4); long-K matmuls are FMA-bound and indifferent.
+
 ## ⭐⭐ T2 — [`tensix_all_reduce_compute`](tensix_all_reduce_compute/README.md)
 **Concept:** FPU destination reuse for a multi-block tile reduction already resident in L1.
 **Situation:** a reducer copies each contributor into DST, repeatedly calls
@@ -62,6 +68,12 @@ for 2 blocks and **5.92× faster** for 8 blocks (six tiles, one Wormhole B0 core
 is **6.75× faster** (**3.46 µs** versus **23.31 µs**).
 **Gist:** initialize FPU add once per DST batch, pair source blocks, accumulate directly into DST,
 and pack only the final sum. Seed DST with one copy only for an odd contributor count.
+
+## ⭐⭐ T2 — [`pack_l1_accumulate`](pack_l1_accumulate/README.md)
+**Concept:** accumulating a running L1 buffer with the packer's L1-accumulation vs. read-modify-write through DEST.
+**Situation:** you build a running buffer by folding a stream of results onto it (`acc += X[b]` — a running sum, an online-softmax output update, a reduction tree) and wrote it the obvious way: unpack `acc`, add the new block on the math engine, pack it back — every step.
+**Measured win:** letting the **packer** accumulate in place (`pack_reconfig_l1_acc(1)`, `pack_tile<true>`) is **2.28× faster** than read-modify-write (**959 µs vs 2184 µs**, 64 fp32 accumulation steps × 4 tiles, one Blackhole core, sharded L1). `rmw` pays an unpack of `acc` + a math add + an in-place pop/reserve/pack/push every step; L1-acc replaces all of it with one pack that folds DEST onto the resident tile.
+**Gist:** in an accumulation loop, don't unpack-add-repack the running buffer — copy the new contribution into DEST and **pack it with `pack_reconfig_l1_acc(1)`** onto the (held, reserved) accumulator using `pack_tile<true>` at the tile's absolute offset. Win scales with step count; shrinks if heavy independent math per step hides the unpack+add.
 
 ## ⭐⭐ T2 — [`compute_fusion`](compute_fusion/README.md)
 **Concept:** fusing a small expression through DEST vs. computing it as separate helper calls that
