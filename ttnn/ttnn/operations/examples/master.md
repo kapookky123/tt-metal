@@ -94,6 +94,12 @@ Ships a `--microbench` mode (`DeviceZoneScopedN` per phase, per TRISC) that show
 engine granularity: the L1 round-trip surfaces as **unpack** cost; dest-reuse surfaces as extra
 **math** cost; SFPU-mul is ~22k ns more math than FPU-mul.
 
+## ⭐⭐⭐ T3 — [`shared_input_reuse`](shared_input_reuse/README.md)
+**Concept:** redundant-DRAM-read elimination — read a shared input once and NoC-multicast it vs. every core re-reading it from DRAM.
+**Situation:** a grid of cores all need the **same** input block `X` (a multicast reader line, grid-filling copies, an attention K/V block every query core consumes). Written the obvious way, each core reads `X` from DRAM — `N × X` of traffic for one block's worth of unique data.
+**Measured result:** there is a **crossover** (Blackhole, `X`=32 tiles, sender + N-worker 2D rect). At low core count the per-core DRAM read **wins** (mcast **0.80×** at 4 cores) — DRAM isn't saturated, so amortizing reads buys nothing while the multicast's read-then-broadcast critical path + semaphore handshake add latency. Once DRAM-bound, read-once+multicast pulls ahead: **0.98×** at 20, **1.13×** at 50, **1.20×** at 100 cores, still climbing.
+**Gist:** don't reflexively "share to avoid re-reading" — a shared-input multicast only pays **once you're DRAM-bandwidth-bound** (many cores hammering the same bytes). Below that it is latency-bound and the per-core DRAM read is faster. Reach for read-once + `noc_async_write_multicast` (sender reads once, receivers ack via a semaphore, sender broadcasts data then a `valid` flag) at full-grid scale. Overlapping the read with the broadcast, and reusing the block across many rounds, push the crossover earlier.
+
 ## ⭐⭐⭐ T3 — [`tensix_all_reduce_ring_transport`](tensix_all_reduce_ring_transport/README.md)
 **Concepts:** neighbor semaphore cost and direction-sensitive NoC contention in serpentine rings.
 **Situation:** a reduce-and-forward ring is much slower when a rectangular group spans two rows.
