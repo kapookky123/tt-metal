@@ -699,3 +699,38 @@
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
+
+# ── Panoptic DeepLab / BEVFormer (Shield, 110-core BH grid) ────────
+
+# Panoptic weights download only under CIv2: model_location_generator gates the
+# fetch on TT_GH_CI_INFRA (forwarded into the container by models-e2e-tests-impl),
+# so these Shield vision tests run on the CIv2 SKU bh_p150b_civ2, not bh_p150.
+- name: 110 cores panoptic-deeplab demo
+  cmd: TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="10,9" pytest models/experimental/panoptic_deeplab/demo/demo.py::test_panoptic_deeplab_demo_pipeline --timeout=1020
+  model: panoptic-deeplab
+  skus:
+    bh_p150b_civ2:
+      timeout: 18
+      tier: 3
+  owner_id: U09LK84G4TF # Nikola Milicevic
+  team: shield
+
+- name: 110 cores panoptic-deeplab
+  cmd: TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="10,9" pytest models/experimental/panoptic_deeplab/tests/pcc/ --timeout=420
+  model: panoptic-deeplab
+  skus:
+    bh_p150b_civ2:
+      timeout: 8
+      tier: 3
+  owner_id: U09LK84G4TF # Nikola Milicevic
+  team: shield
+
+- name: 110 cores bevformer
+  cmd: TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="10,9" pytest models/experimental/bevformer/tests/pcc/ --timeout=660
+  model: bevformer
+  skus:
+    bh_p150b_civ2:
+      timeout: 12
+      tier: 3
+  owner_id: U08E1JCMAJF # Marko Bezulj
+  team: shield
