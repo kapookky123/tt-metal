@@ -1049,28 +1049,93 @@ class Qwen36Model:
     def warmup_prefill_masked_buckets(self, page_table, buckets=None):
         """Compile every masked-bucket prefill program up front (warmup).
 
-        For each bucket runs two dummy prefills: one at the exact bucket length (the no-mask
-        program) and one shorter (the masked program — the GDN mask multiply + the conv-state
-        and logit one-hot matmuls). After this, a real short prompt of ANY length rounds up to
-        an already-compiled bucket and never compiles at request time — the root cause of the
-        trace-clobber hang. MUST run while the GDN is in its serving state mode and BEFORE any
-        trace is parked; capture_prefill_trace_chunked calls this just before begin_trace_capture.
-        Requires page_table to cover the largest bucket (max 2048 -> 32 blocks of 64)."""
+        Two kinds of program are compiled here:
+          * BUCKET-keyed programs (SDPA / GDN mask / logit-select / norm / MLP-or-MoE): one per
+            (bucket, is_full_bucket). Warmed with a real dummy forward at each bucket, once masked
+            (actual_len < bucket) and once no-mask (actual_len == bucket).
+          * FILL-WIDTH-keyed program (paged_fill_cache): its program hash includes the fill tensor
+            shape (seq = fill_blocks * block_size), so it recompiles per fill width. A tail/short
+            prompt can land on ANY width in 1..ceil(max_bucket/block_size); each is warmed DIRECTLY
+            by _warmup_paged_fill_widths, without a full-model forward.
+
+        The direct fill warm replaces an older sweep that re-ran a whole all-layer forward once per
+        fill width purely to reach paged_fill_cache — at block_size 64 that was ~67 forwards (the
+        16 at the 2048 bucket dominated capture).
+
+        MUST run while the GDN is in serving state mode and BEFORE any trace is parked;
+        capture_prefill_trace_chunked calls this just before begin_trace_capture. page_table must
+        cover the largest bucket."""
         if buckets is None:
             buckets = self._PREFILL_MASK_BUCKETS
         block_size = get_block_size(self._paged_kv_caches)
-        # The masked GDN/SDPA/sel programs key on the bucket; paged_fill_cache keys on the
-        # real-block FILL WIDTH = ceil(valid_len/64), which a real prompt/tail can land on at any
-        # value in 1..max_width. Warm each width via a vlen=width*block_size: w*64 rounds to its
-        # bucket and produces fill width w. This sweep also covers, per bucket, both the no-mask
-        # variant (vlen == bucket) and the masked variant (vlen < bucket).
-        max_width = max(buckets) // block_size
-        for w in range(1, max_width + 1):
-            vlen = w * block_size
-            b = self._mask_bucket_for(vlen)
-            toks = torch.zeros(1, vlen, dtype=torch.int32)
-            self.prefill_masked_bucket(toks, page_table, actual_len=vlen, bucket=b)
+
+        # Bucket-keyed programs: one masked + one no-mask forward per bucket.
+        seen = set()
+        for bucket in sorted(buckets):
+            for actual_len in (max(1, bucket // 2), bucket):
+                actual_len = max(1, min(actual_len, bucket))
+                key = (bucket, actual_len == bucket)
+                if key in seen:
+                    continue
+                seen.add(key)
+                toks = torch.zeros(1, actual_len, dtype=torch.int32)
+                self.prefill_masked_bucket(toks, page_table, actual_len=actual_len, bucket=bucket)
+        # Fill-width-keyed programs: warm every width directly (no full forward).
+        self._warmup_paged_fill_widths(page_table, buckets, block_size)
         ttnn.synchronize_device(self.device)
+
+    def _warmup_paged_fill_widths(self, page_table, buckets, block_size):
+        """Compile the per-fill-width programs in TPAttention.forward_prefill_paged's KV-fill
+        sub-path WITHOUT a full-model forward. Both the `ttnn.slice` that cuts k/v down to the
+        real block span AND `ttnn.experimental.paged_fill_cache` hash on the fill tensor shape
+        (seq = fill_blocks * block_size), so each recompiles per width; a real short prompt / tail
+        at an un-warmed width would compile after the trace is parked and clobber it (hang).
+
+        Reproduce the exact sub-path — slice a full [1, n_local_kv_heads, bucket, head_dim] bf16
+        TILE DRAM tensor to [.., page_len, ..] then paged_fill_cache into the first attention
+        layer's cache — for every (bucket, fill_width) a request can hit. The 40-layer body is
+        NOT run: these ops are shape-keyed, so warming them once serves every layer, and this is
+        far cheaper than the legacy per-width all-layer forward. batch_idx is runtime-only (out of
+        the hash). This must cover EVERY fill-width-dependent op in the fill sub-path — verify after
+        changes with set_program_cache_misses_allowed(False) + a prefill width sweep after capture."""
+        if not self._paged_kv_caches:
+            return
+        k_cache, v_cache = self._paged_kv_caches[0]
+        nkv, hd = k_cache.shape[1], k_cache.shape[3]
+        mapper = ttnn.ReplicateTensorToMesh(self.device) if self.num_devices > 1 else None
+        seen = set()
+        for bucket in sorted(buckets):
+            k_full = ttnn.from_torch(
+                torch.zeros(1, nkv, bucket, hd, dtype=torch.bfloat16),
+                dtype=k_cache.dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=mapper,
+            )
+            for w in range(1, num_blocks_in_seq(bucket, block_size) + 1):
+                page_len = min(w * block_size, bucket)
+                key = (bucket, page_len)
+                if key in seen:
+                    continue
+                seen.add(key)
+                pt = ttnn.from_torch(
+                    page_table[:, :w].contiguous(),
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device,
+                    mesh_mapper=mapper,
+                )
+                if page_len < bucket:
+                    fill = ttnn.slice(k_full, (0, 0, 0, 0), (1, nkv, page_len, hd))
+                else:
+                    fill = k_full
+                ttnn.experimental.paged_fill_cache(k_cache, fill, pt, batch_idx=0)
+                ttnn.experimental.paged_fill_cache(v_cache, fill, pt, batch_idx=0)
+                if page_len < bucket:
+                    ttnn.deallocate(fill)
+                ttnn.deallocate(pt)
+            ttnn.deallocate(k_full)
 
     def prefill_traced_chunked(self, token_ids, page_table, actual_len):
         """Prefill by replaying the captured per-chunk trace for each FULL 2048-token chunk,
