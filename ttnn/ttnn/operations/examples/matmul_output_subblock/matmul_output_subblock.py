@@ -81,9 +81,11 @@ void kernel_main() {
     cb_reserve_back(cb_a, Mt * Kt); cb_push_back(cb_a, Mt * Kt);
     cb_reserve_back(cb_b, Kt * Nt); cb_push_back(cb_b, Kt * Nt);
 
-    // Matmul maps in0->SrcB, in1->SrcA: boot with SrcOrder::Reverse.
+    // Matmul maps in0->SrcB, in1->SrcA: boot the one-time hw_configure with SrcOrder::Reverse, then
+    // the short matmul unpack/math init (no hw_configure -- mm_block_init is deprecated and would
+    // redundantly re-run the whole hw_configure MMIO that compute_kernel_hw_startup already did).
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a, cb_b, cb_c);
-    mm_block_init(cb_a, cb_b, cb_c, /*transpose=*/0, /*ct=*/sb_w, /*rt=*/sb_h, /*kt=*/Kt);
+    matmul_block_init(cb_a, cb_b, /*transpose=*/0, /*ct=*/sb_w, /*rt=*/sb_h, /*kt=*/Kt);
 
     CircularBuffer a_buf(cb_a), b_buf(cb_b), c_buf(cb_c);
 
