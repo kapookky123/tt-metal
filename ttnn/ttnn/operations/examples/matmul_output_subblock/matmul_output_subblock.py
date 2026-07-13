@@ -1,68 +1,67 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Single-core compute-only benchmark: matmul OUTPUT SUBBLOCK sizing.
+"""Single-core compute-only benchmark: matmul OUTPUT-SUBBLOCK shape → SRC-register argument reuse.
 
-A blocked tiled matmul `C[M,N] = A[M,K] @ B[K,N]` accumulates its K contraction in the
-DEST register file and packs the result out subblock by subblock. Each output subblock costs
-one `tile_regs_acquire / commit / wait / release` cycle (the MATH<->PACK handshake) plus the
-pack. The output-subblock size — how many output tiles (`sb_h x sb_w`) share one DEST cycle —
-is a pure kernel-author knob:
+A blocked tiled matmul `C[M,N] = A[M,K] @ B[K,N]` computed with the `matmul_block` kernel-lib helper.
+The helper produces the output one `sb_h x sb_w` subblock at a time; each subblock is a single block
+matmul on the Matrix Unit. The load-bearing knob is the **subblock shape**, because of how operands
+are reused in the SRC registers within one block-matmul call:
 
-  subblock_1x1 (baseline): one output tile per DEST cycle. For an Mt x Nt output that is
-                           Mt*Nt acquire/release cycles — the handshake overhead is paid
-                           once per tile.
-  subblock_2x2           : a 2x2 = 4-tile output subblock per DEST cycle -> Mt*Nt/4 cycles.
-                           The K-accumulation FMAs are identical; only the number of
-                           acquire/release/pack handshakes changes.
+  - A WIDE subblock (`sb_w > sb_h`, e.g. 1x8): one A row-tile is loaded into a SRC register ONCE and
+    multiplied against all `sb_w` B column-tiles — A is reused `sb_w` times instead of re-fetched per
+    output tile.
+  - A TALL subblock (`sb_h > sb_w`, e.g. 8x1): one B column-tile is loaded once and reused across all
+    `sb_h` A row-tiles.
+  - A 1x1 subblock reuses NOTHING: every output tile re-loads both its A and B operand into SRC.
 
-Everything lives in sharded L1 on one Tensix core — A, B and C are all resident, there is no
-DRAM movement, so the measured delta is pure compute: the per-subblock DEST-handshake overhead
-that a larger subblock amortizes.
+So a bigger subblock amortizes SRC-register operand loads (and the per-subblock init/handshake) over
+more output tiles. Everything is sharded in L1 on one Tensix core — no DRAM in the fast path — so the
+measured delta is that operand-reuse effect.
 
-The K contraction is accumulated in a 32-bit DEST (`fp32_dest_acc_en=True`), which is the
-correct mode for a bf16 matmul with Kt>1 (bf16 K-accumulation would round every step). That
-caps a DEST subblock at 4 tiles, so 2x2 is the largest square that fits — the "fill the
-accumulator" endpoint. The kernels are byte-identical across variants except the compile-time
-`sb_h`/`sb_w`, and the output is packed row-major (`pack_tile<true>` to the tile's absolute
-C position) so every variant produces the identical, correct C.
-
-See README.md for the mechanism, the ns numbers, and the CLI.
+To isolate the output-block reuse cleanly the contraction is a single K-tile (`Kt=1`, K=32): the win
+is entirely in how each subblock is produced, not in K accumulation. That also frees the DEST budget
+(no fp32 accumulator needed for a single K-tile), so a subblock may fill all 8 DEST tiles — enough for
+1x8 / 8x1. The output is packed row-major (`OutputCBLayout::TileRowMajor`) so every variant produces
+the identical, correct C. See README.md.
 """
 
 import ttnn
 
 TILE = 32
-CB_A = 0  # A, sharded L1 (resident)
-CB_B = 1  # B, sharded L1 (resident)
+CB_A = 0  # A, sharded L1 (resident) -> matmul in0 (SrcB)
+CB_B = 1  # B, sharded L1 (resident) -> matmul in1 (SrcA)
 CB_C = 16  # C, sharded L1 (output)
 
-# Baseline first: 1x1 is the trap (one DEST handshake per output tile). The rest group more
-# output tiles per handshake; 2x2 fills the whole 4-tile fp32 DEST, 1x2/2x1 fill half of it
-# (which leaves DEST room for MATH<->PACK double-buffering — a shape knob, not just a size one).
-VARIANTS = ("subblock_1x1", "subblock_1x2", "subblock_2x1", "subblock_2x2")
+# Baseline first: 1x1 reuses nothing. The rest reuse an operand across the subblock:
+# wide (1x8, 2x4) reuse A across B tiles; tall (8x1, 4x2) reuse B across A rows; 2x2 is balanced.
+VARIANTS = ("sb_1x1", "sb_1x8", "sb_8x1", "sb_2x4", "sb_4x2", "sb_2x2")
 
-# variant -> (out_subblock_h, out_subblock_w) in tiles. sb_h*sb_w must fit the fp32 DEST (4).
+# variant -> (out_subblock_h, out_subblock_w) in tiles.
 SUBBLOCK = {
-    "subblock_1x1": (1, 1),
-    "subblock_1x2": (1, 2),
-    "subblock_2x1": (2, 1),
-    "subblock_2x2": (2, 2),
+    "sb_1x1": (1, 1),
+    "sb_1x8": (1, 8),
+    "sb_8x1": (8, 1),
+    "sb_2x4": (2, 4),
+    "sb_4x2": (4, 2),
+    "sb_2x2": (2, 2),
 }
 
-# fp32 DEST holds 4 tiles (half-sync). A subblock must fit: sb_h * sb_w <= DST_TILES.
-DST_TILES = 4
+# fp16 DEST holds 8 tiles (half-sync, no fp32 accumulator). A subblock must fit: sb_h * sb_w <= 8.
+DST_TILES = 8
 
 _MATMUL_KERNEL = r"""
 #include <cstdint>
-#include "api/compute/tile_move_copy.h"
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 
-// C[M,N] = A[M,K] @ B[K,N], single K-block: the whole Kt contraction accumulates in DEST.
-// The output is tiled into sb_h x sb_w subblocks; each subblock is one DEST acquire/release
-// cycle. Larger subblocks pay fewer MATH<->PACK handshakes for the same FMAs. Output is
-// packed row-major via pack_tile<true> so C is correct regardless of the subblock size.
+namespace ckl = compute_kernel_lib;
+
+// C[M,N] = A[M,K] @ B[K,N] via the matmul_block helper, single K-block. The output-subblock shape
+// (sb_h x sb_w) sets how operands are reused in SRC within each block-matmul call. Inputs are
+// retained across the in-kernel iterations (sharded, resident); output is packed row-major so C is
+// correct for any subblock shape.
 void kernel_main() {
     constexpr uint32_t Mt = get_compile_time_arg_val(0);
     constexpr uint32_t Nt = get_compile_time_arg_val(1);
@@ -71,53 +70,31 @@ void kernel_main() {
     constexpr uint32_t sb_w = get_compile_time_arg_val(4);
     constexpr uint32_t kernel_iters = get_compile_time_arg_val(5);
     constexpr uint32_t cb_a = 0, cb_b = 1, cb_c = 16;
-    constexpr uint32_t Msb = Mt / sb_h;
-    constexpr uint32_t Nsb = Nt / sb_w;
+    constexpr uint32_t m_sb = Mt / sb_h;  // output subblocks along M
+    constexpr uint32_t n_sb = Nt / sb_w;  // output subblocks along N
 
-    // Sharded inputs are already resident in L1 — mark them available once.
+    // Sharded inputs already resident in L1 — mark them available once; the matmul retains them
+    // (WaitAndRetainOnLastBlock) so they stay fronted across every iteration.
     cb_reserve_back(cb_a, Mt * Kt); cb_push_back(cb_a, Mt * Kt);
     cb_reserve_back(cb_b, Kt * Nt); cb_push_back(cb_b, Kt * Nt);
 
+    // Matmul maps in0->SrcB, in1->SrcA: boot with SrcOrder::Reverse.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a, cb_b, cb_c);
-    matmul_init(cb_a, cb_b);
+    mm_block_init(cb_a, cb_b, cb_c, /*transpose=*/0, /*ct=*/sb_w, /*rt=*/sb_h, /*kt=*/Kt);
 
-    cb_wait_front(cb_a, Mt * Kt);
-    cb_wait_front(cb_b, Kt * Nt);
+    CircularBuffer a_buf(cb_a), b_buf(cb_b), c_buf(cb_c);
 
     for (uint32_t iter = 0; iter < kernel_iters; ++iter) {
-        cb_reserve_back(cb_c, Mt * Nt);
-        for (uint32_t msb = 0; msb < Msb; ++msb) {
-            for (uint32_t nsb = 0; nsb < Nsb; ++nsb) {
-                // tile_regs_acquire zeroes DEST, so the Kt matmul_tiles accumulate cleanly.
-                tile_regs_acquire();
-                for (uint32_t h = 0; h < sb_h; ++h) {
-                    for (uint32_t w = 0; w < sb_w; ++w) {
-                        const uint32_t m = msb * sb_h + h;
-                        const uint32_t n = nsb * sb_w + w;
-                        const uint32_t dst = h * sb_w + w;
-#ifndef MOS_SKIP_MATMUL
-                        for (uint32_t k = 0; k < Kt; ++k) {
-                            matmul_tiles(cb_a, cb_b, m * Kt + k, k * Nt + n, dst);
-                        }
-#else
-                        (void)m; (void)n;  // microbench: skip the FMAs, keep the DEST-handshake scaffolding
-#endif
-                    }
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t h = 0; h < sb_h; ++h) {
-                    for (uint32_t w = 0; w < sb_w; ++w) {
-                        const uint32_t m = msb * sb_h + h;
-                        const uint32_t n = nsb * sb_w + w;
-                        const uint32_t dst = h * sb_w + w;
-                        pack_tile<true>(dst, cb_c, m * Nt + n);  // row-major C position
-                    }
-                }
-                tile_regs_release();
-            }
-        }
-        cb_push_back(cb_c, Mt * Nt);
+        ckl::matmul_block<
+            /*transpose=*/false,
+            /*packer_l1_acc=*/false,
+            ckl::LastBlockTarget::Out,
+            ckl::OutputCBLayout::TileRowMajor,
+            ckl::matmul_config::InitMode::Short,
+            ckl::InputPolicy::WaitAndRetainOnLastBlock,
+            ckl::InputPolicy::WaitAndRetainOnLastBlock>(
+            a_buf, b_buf, c_buf, c_buf, ckl::MatmulBlockShape::of(m_sb, n_sb, sb_h, sb_w, Kt, 1));
+        // Drain the row-major output between iterations (the last iteration's C is left for readback).
         if (iter + 1 < kernel_iters) { cb_wait_front(cb_c, Mt * Nt); cb_pop_front(cb_c, Mt * Nt); }
     }
     cb_pop_front(cb_a, Mt * Kt);
@@ -151,17 +128,13 @@ def validate(a, b, variant):
         raise ValueError(f"matmul_output_subblock: inner dims must match, got A={a.shape} B={b.shape}")
     sb_h, sb_w = SUBBLOCK[variant]
     if sb_h * sb_w > DST_TILES:
-        raise ValueError(f"matmul_output_subblock: subblock {sb_h}x{sb_w} exceeds fp32 DEST budget {DST_TILES}")
-    Mt, Kt = (list(a.shape)[0] // TILE, list(a.shape)[1] // TILE)
-    Nt = list(b.shape)[1] // TILE
+        raise ValueError(f"matmul_output_subblock: subblock {sb_h}x{sb_w} exceeds DEST budget {DST_TILES}")
+    Mt, Nt = (list(a.shape)[0] // TILE, list(b.shape)[1] // TILE)
     if Mt % sb_h or Nt % sb_w:
         raise ValueError(f"matmul_output_subblock: Mt={Mt},Nt={Nt} must divide subblock {sb_h}x{sb_w}")
 
 
-def create_program_descriptor(a, b, c, *, variant, kernel_iters, skip_matmul=False):
-    """Build the descriptor. `skip_matmul=True` compiles out the FMAs but keeps the per-subblock
-    DEST acquire/commit/wait/release + pack scaffolding — a microbench that isolates the handshake
-    overhead the subblock size amortizes (output is meaningless in this mode)."""
+def create_program_descriptor(a, b, c, *, variant, kernel_iters):
     validate(a, b, variant)
     sb_h, sb_w = SUBBLOCK[variant]
     Mt, Kt = (list(a.shape)[0] // TILE, list(a.shape)[1] // TILE)
@@ -172,10 +145,9 @@ def create_program_descriptor(a, b, c, *, variant, kernel_iters, skip_matmul=Fal
         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
         core_ranges=_single_core(),
         compile_time_args=[Mt, Nt, Kt, sb_h, sb_w, kernel_iters],
-        defines=[("MOS_SKIP_MATMUL", "1")] if skip_matmul else [],
-        # fp32 DEST accumulation is the correct mode for a bf16 matmul with Kt>1; HiFi2 avoids
-        # the HiFi4+fp32_dest_acc bf16 K-accumulator corruption note.
-        config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi2),
+        # Single K-tile contraction: no K accumulation, so no fp32 DEST needed -> the 8-tile fp16
+        # DEST budget is free for wide/tall subblocks (up to 8). HiFi2 is correct for bf16 here.
+        config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi2),
     )
     cbs = [
         ttnn.cb_descriptor_from_sharded_tensor(CB_A, a),
@@ -185,9 +157,9 @@ def create_program_descriptor(a, b, c, *, variant, kernel_iters, skip_matmul=Fal
     return ttnn.ProgramDescriptor(kernels=[compute], semaphores=[], cbs=cbs)
 
 
-def matmul_output_subblock(a, b, *, variant="subblock_2x2", kernel_iters=1):
-    """C = A @ B on one core, all operands sharded in L1. `variant` sets the output-subblock
-    size (see VARIANTS / SUBBLOCK). Output is the identical, correct C for every variant."""
+def matmul_output_subblock(a, b, *, variant="sb_2x2", kernel_iters=1):
+    """C = A @ B on one core, all operands sharded in L1. `variant` sets the output-subblock shape
+    (see VARIANTS / SUBBLOCK). Output is the identical, correct C for every variant."""
     if kernel_iters < 1:
         raise ValueError("matmul_output_subblock: kernel_iters must be >= 1")
     validate(a, b, variant)

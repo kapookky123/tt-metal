@@ -54,10 +54,10 @@ achieved DRAM bandwidth. Reader on NoC0, writer on NoC1 to overlap.
 **Gist:** on a DRAM-bound move, move whole pages and batch barriers; don't scatter sub-tile faces.
 
 ## ⭐⭐ T2 — [`matmul_output_subblock`](matmul_output_subblock/README.md)
-**Concept:** matmul output-subblock size → per-subblock MATH↔PACK handshake amortization vs. DEST double-buffering.
-**Situation:** you wrote a tiled matmul that computes **one output tile per `tile_regs` acquire/commit/wait/release + pack** cycle (1×1 subblock), and wonder whether grouping tiles into a bigger output subblock is worth it.
-**Measured win:** the handshake amortization is real but **bounded and shape-dependent** (Wormhole/Blackhole, 1 core, sharded L1). With the FMAs removed (microbench) it is monotonic — a 4-tile `2×2` subblock is **1.58×** the 1×1 baseline. But in a full matmul it only helps when the contraction is short: at Kt=1 `2×2` is 1.39×, yet at **Kt=2 `2×2` is 0.84× (slower)** because filling the 4-tile fp32 DEST loses MATH↔PACK double-buffering — while the half-DEST `1×2`/`2×1` still win (1.08×). By Kt≥4 it is FMA-bound (~1.0×).
-**Gist:** group output tiles per DEST handshake, but **don't necessarily fill the accumulator** — leave headroom for MATH↔PACK overlap (a half-DEST `1×2`/`2×1` can beat a full-DEST `2×2`). The whole lever only matters for **short-K** matmuls (e.g. attention QKᵀ/PV, K≈2–4); long-K matmuls are FMA-bound and indifferent.
+**Concept:** matmul output-subblock shape → SRC-register operand reuse (via the `matmul_block` helper).
+**Situation:** you wrote a tiled matmul that produces **one output tile per block-matmul** (a `1×1` subblock), so every output tile re-loads both its A and B operand into the SRC registers; you wonder whether a bigger output subblock is worth it.
+**Measured win:** grouping output tiles into a bigger subblock is **~1.46×** (Blackhole, 1 core, sharded L1, M=N=16, Kt=1). A **wide** subblock (`1×8`) loads one A-tile into SRC once and reuses it across 8 B-tiles; a **tall** one (`8×1`) reuses one B-tile across 8 A-rows. The win tracks subblock **size**, not shape — every 8-tile subblock (`1×8`,`8×1`,`2×4`,`4×2`) lands at 1.46×, wide (reuse A) and tall (reuse B) symmetric; the 4-tile `2×2` gets 1.40× (less amortization). Ceiling is the DEST budget (8 fp16 tiles).
+**Gist:** make the output subblock as large as the DEST budget allows — it amortizes the SRC operand load across the block. Caveat: a real multi-K matmul (`Kt>1`) needs a 32-bit DEST (`fp32_dest_acc_en`), halving the budget to 4 tiles, so cap the subblock at 4 (e.g. `2×2`/`1×4`) for ~1.40×. Matters most for **short-K** matmuls (e.g. attention QKᵀ/PV) where the contraction can't hide the per-tile operand-load overhead.
 
 ## ⭐⭐ T2 — [`tensix_all_reduce_compute`](tensix_all_reduce_compute/README.md)
 **Concept:** FPU destination reuse for a multi-block tile reduction already resident in L1.
