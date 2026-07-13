@@ -162,7 +162,7 @@ def test_matmul_output_subblock_device_perf(device):
     ]
     for variant in VARIANT_LIST:
         sb_h, sb_w = SUBBLOCK[variant]
-        reuse = "A" if sb_w > sb_h else ("B" if sb_h > sb_w else ("-" if sb_h == 1 else "A/B"))
+        reuse = "-" if (sb_h == 1 and sb_w == 1) else ("B" if sb_h > sb_w else "A")
         m, s = ns[variant]
         tag = "  (base)" if variant == "sb_1x1" else f"  {base/m:5.2f}x"
         lines.append(f"    {variant:<10}  {f'{sb_h}x{sb_w}':>8}  {reuse:>6}  {m:>12.1f}  {s:>5.1f}{tag}")
@@ -186,7 +186,7 @@ def test_matmul_output_subblock_device_perf(device):
     ]
     for variant in VARIANT_LIST:
         sb_h, sb_w = SUBBLOCK[variant]
-        reuse = "A (across B)" if sb_w > sb_h else ("B (across A)" if sb_h > sb_w else ("none" if sb_h == 1 else "A+B"))
+        reuse = "none" if (sb_h == 1 and sb_w == 1) else ("B (across A)" if sb_h > sb_w else "A (across B)")
         m, s = ns[variant]
         md.append(f"| {variant} | {sb_h}×{sb_w} | {reuse} | {m:.1f} | {s:.1f} | {base/m:.2f}x |")
     try:

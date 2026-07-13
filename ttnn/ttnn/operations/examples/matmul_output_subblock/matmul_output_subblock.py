@@ -13,7 +13,10 @@ are reused in the SRC registers within one block-matmul call:
     output tile.
   - A TALL subblock (`sb_h > sb_w`, e.g. 8x1): one B column-tile is loaded once and reused across all
     `sb_h` A row-tiles.
-  - A 1x1 subblock reuses NOTHING: every output tile re-loads both its A and B operand into SRC.
+  - A SQUARE subblock (`sb_h == sb_w`, e.g. 2x2) still reuses: the LLK condition is `reuse_a =
+    ct_dim >= rt_dim` (`llk_unpack_AB_matmul.h`), so the tie takes the reuse-A path — A is held and B
+    streamed across the `sb_w` columns. Any subblock with a dimension > 1 reuses an operand.
+  - Only a 1x1 subblock reuses NOTHING: every output tile re-loads both its A and B operand into SRC.
 
 So a bigger subblock amortizes SRC-register operand loads (and the per-subblock init/handshake) over
 more output tiles. Everything is sharded in L1 on one Tensix core — no DRAM in the fast path — so the
