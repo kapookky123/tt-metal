@@ -65,7 +65,7 @@ All verified present:
 - **Why:** redundant K/V DRAM traffic scales with Q-chunks-per-head and (GQA) `gqa_factor` — an order
   of magnitude for long sequences. Prefill is DRAM-bandwidth-bound → the single biggest win.
 
-**2. Matmul output-subblock sizing (fill the DST accumulator)**
+**2. Matmul output-subblock sizing (SRC-register operand reuse)**
 - **Human:** `determine_largest_subblock_size` picks the largest output subblock fitting the DST
   budget (`dst_size = fp32_dest_acc_en ? 4 : 8`) for each matmul (`program_factory.cpp:366-370,421-422`,
   `sdpa_subblock_utils.hpp:15-47`); work-chunk size is config-driven (default 32,
@@ -73,8 +73,20 @@ All verified present:
 - **AI:** `MatmulBlockShape::of(q_cnt, kv_cnt, 1, 1, Dt, 1)` (QK) and `of(q_cnt, Dt, 1, 1, kv_cnt, 1)`
   (PV) → **1×1 output subblocks, always, regardless of shape** (`compute.cpp:140,293`). Arg order
   verified: `of(in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, in0_block_k,
-  num_k_blocks)` (`matmul_block_helpers.hpp:157-166`) — the two `1`s ARE `sb_h`/`sb_w`. One output tile
-  per `tile_regs` acquire/commit/wait/release/pack cycle → maximal per-tile overhead.
+  num_k_blocks)` (`matmul_block_helpers.hpp:157-166`) — the two `1`s ARE `sb_h`/`sb_w`.
+- **Why it matters (mechanism — corrected):** the dominant lever is **SRC-register operand reuse**
+  inside each block-matmul call, NOT per-tile `tile_regs` handshake amortization (my first draft's
+  framing). Within one `ckernel::matmul_block` (`reuse_a = ct_dim ≥ rt_dim`,
+  `llk_unpack_AB_matmul.h:46,322`), a **wide** output subblock (`out_subblock_w`) loads one A row-tile
+  into SRC **once** and reuses it across all `sb_w` B column-tiles; a **tall** subblock
+  (`out_subblock_h`) reuses one B tile across `sb_h` A rows. A `1×1` subblock reuses nothing — every
+  output tile re-loads both operands into SRC. So the human's largest-DST-fitting subblock amortizes
+  the SRC operand load over the whole block, while the AI's fixed `1×1` re-fetches operands per tile.
+  Isolated on-device (Blackhole, single-K-tile matmul, sharded L1) in the `matmul_output_subblock`
+  perf-lab example: an 8-tile subblock is **~1.46×** the `1×1` baseline (a 4-tile `2×2` is 1.40×), the
+  win governed by subblock *size* with wide/tall symmetric. NOTE: an earlier draft attributed this to
+  MATH↔PACK handshake amortization + DEST double-buffering measured via a raw `matmul_tiles` loop —
+  that measurement never exercised block operand reuse and is superseded by the `matmul_block` result.
 - **CORRECTION (defect found):** an earlier draft said the L1-budget fitter "collapses chunks to 1×1
   for head_dim ≥ 256". **Wrong.** The fitter (`MAX_CHUNK=4`, `program_descriptor.py:44,134-174`) keeps
   chunk C=4 (bf16) / C=3 (fp32) at D=256 and only reaches the C=1 floor near **D=1024**; the `D>=256`
@@ -150,9 +162,9 @@ must use a neutral carrier workload and name no production op (perf-lab hard rul
 
 | # | Generic pattern | Symptom it matches | A/B | Tier | New vs extend |
 |---|-----------------|--------------------|-----|------|----------------|
-| 1 | **Cross-core input reuse** ("read once, share many") | read-redundancy > 1; same input re-read from DRAM by N cores; DRAM-bound | each-core-DRAM-read → NoC forward chain → row multicast | T3 | new (family: `reader_placement`, `tensix_all_reduce`) |
-| 2 | **Output-subblock sizing** (fill DST) | small matmuls, `out_subblock=1×1`, per-tile overhead | 1×1 vs 2×2 vs largest-DST-fitting subblock | T2 | new (family: `compute_fusion`) |
-| 3 | **Accumulate-onto-L1 with the packer** | accumulation loop with per-iter DST round-trip + copy | copy/add/copy-through-DST vs `pack` + `acc_to_l1` | T2 | new (family: `tensix_all_reduce_compute`) |
+| 1 | **Cross-core input reuse** ("read once, share many") | read-redundancy > 1; same input re-read from DRAM by N cores; DRAM-bound | each-core-DRAM-read vs read-once + row/2D multicast | T3 | **BUILT** (`shared_input_reuse`; crossover 0.80× → 1.19× as cores 4→100 on BH) |
+| 2 | **Matmul output-subblock sizing** (SRC operand reuse) | `matmul_block` with `out_subblock=1×1`; operands re-loaded into SRC per output tile | 1×1 (no reuse) vs wide 1×N (reuse A) / tall N×1 (reuse B) / largest-DST-fitting subblock | T2 | **BUILT** (`matmul_output_subblock`; ~1.46× @ 8-tile subblock on BH) |
+| 3 | **Accumulate-onto-L1 with the packer** | accumulation loop with per-iter DST round-trip + copy | copy/add/copy-through-DST vs `pack` + `acc_to_l1` | T2 | **BUILT** (`pack_l1_accumulate`; 2.28× on BH) |
 | 4 | **Fused streaming running-reduction** (3 levers: fuse reduce+combine; swap-not-copy; defer final reduce) | accumulation loop with separate reduce/combine passes + per-iter copies + full reduce every iter | unfused/copy/per-iter-reduce vs fused/swap/deferred | T2/T3 | new (family: `compute_fusion`) |
 | 5 | **Load balancing for skewed work** | variable/monotonic per-unit cost + contiguous `split_work_to_cores` | contiguous vs paired/zigzag assignment; measure max-core time | T2 | new (work-distribution) |
 | 6 | **Hoist invariant operand generation** (precompute-once palette) | per-iteration scalar regeneration of an index-determined (data-independent) operand; adding an all-zero operand | regenerate-per-iter vs generate-once-and-index (+ skip no-op) | T3 | new |
