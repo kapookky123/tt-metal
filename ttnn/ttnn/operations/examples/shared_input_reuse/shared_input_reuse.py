@@ -1,254 +1,361 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Multi-core data-movement benchmark: reusing a shared input across cores ("read once, share many").
+"""Multi-core data-movement benchmark: reusing a shared K/V stream across cores ("read once, share many").
 
-A 2D rectangle of `N` worker cores each need the SAME input block `X` (`T` tiles) to do their work
-(here the work is trivial — each core writes its copy of `X` to its own DRAM output slice). There are
-two kernel-author ways to get `X` onto all `N` cores:
+A fixed 2×`grid_x` rectangle of worker cores each need the SAME multi-MB input `X` — modeled on a real
+Scaled-Dot-Product-Attention K head: `[S_kv, head_dim]`, which is far larger than L1, so (exactly like
+the production op) it is streamed through L1 in `k_chunk`-sized chunks. `X` lives in DRAM, interleaved.
+Every core does the SAME trivial job — fold the whole stream into one running tile-sum (kept in the DEST
+accumulator, one write-back at the end) — so the only thing that differs between the two variants is HOW
+each core gets the stream:
 
-  per_core_dram (baseline): every core reads `X` from DRAM itself. That is `N x T` tiles of DRAM
-                 read traffic for one tile's worth of unique data — the same bytes fetched N times.
+  per_core_dram (baseline): every core reads the whole K stream from DRAM itself. With N cores that is
+                 `N × S_kv × head_dim` of DRAM read traffic for one stream's worth of unique data.
+  mcast (optimized): the top-left injector reads each chunk from DRAM ONCE and NoC-multicasts it to all
+                 the other cores (per-chunk semaphore handshake — the production forwarding pattern), so
+                 DRAM sees the stream once and the copies travel core-to-core.
 
-  mcast (optimized): ONE core reads `X` from DRAM once (`T` tiles), then NoC-multicasts it to the
-                 other `N-1` cores (a semaphore handshake: receivers signal ready, sender broadcasts
-                 the data then a 'valid' flag). DRAM sees `X` once; the copies travel core-to-core.
-
-The concept is DRAM-read amortization / NoC contention, so compute is trivial and the input is DRAM
-interleaved on a multi-core grid — the measured delta is the read strategy. The workers form a
-rectangle (cols 1..); the sender sits at (0,0) outside it, so the multicast target is one clean
-contiguous rectangle. See README.md.
+Output is one tile per core (`N` tiles) — negligible next to the multi-MB read — so the kernel is
+READ-bound and the measured delta is the read strategy. Geometry is fixed (one 2×`grid_x` rectangle used
+by both variants), so core placement is not a hidden variable (contrast `reader_placement`, which
+isolates exactly that: WHERE a fixed-work line sits). See README.md.
 """
 
 import ttnn
 
 TILE = 32
-CB_IN = 0  # staging buffer for X (T tiles), on every core
-SEM_SENDER = 0  # receivers -> sender: "I am ready to receive"
-SEM_RECV = 1  # sender -> receivers: "the data is valid"
+CB_IN = 0  # one K chunk at a time (chunk_tiles), streamed into L1
+CB_ZERO = 2  # a single all-zero tile (built on-device), the +0 operand for the acc_to_dest add
+CB_OUT = 16  # per-core output: the running tile-sum (1 tile)
+# The multicast semaphores are owned/allocated by ttnn.Mcast2D (base_sem_id=0 -> data_ready + consumer_ready).
 
 VARIANTS = ("per_core_dram", "mcast")
 
-# Baseline: every core reads X from DRAM and writes it to its own output slice.
-_PER_CORE_KERNEL = r"""
+# ---- Reader (baseline): stream every chunk of the K head from DRAM into cb_in. ----
+_READER_KERNEL = r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
-    uint32_t in_addr = get_arg_val<uint32_t>(0);
-    uint32_t out_addr = get_arg_val<uint32_t>(1);
-    uint32_t my_index = get_arg_val<uint32_t>(2);
-    constexpr uint32_t T = get_compile_time_arg_val(0);
+    uint32_t x_addr = get_arg_val<uint32_t>(0);
+    constexpr uint32_t chunk_tiles = get_compile_time_arg_val(0);
+    constexpr uint32_t num_chunks = get_compile_time_arg_val(1);
     constexpr uint32_t cb_in = 0;
-    constexpr auto in_args = TensorAccessorArgs<1>();
-    constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
+    constexpr auto x_args = TensorAccessorArgs<2>();
 
     const uint32_t tile_bytes = get_tile_size(cb_in);
-    const auto in_acc = TensorAccessor(in_args, in_addr, tile_bytes);
-    const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
-    const uint32_t l1 = get_write_ptr(cb_in);
+    const auto x_acc = TensorAccessor(x_args, x_addr, tile_bytes);
 
-    // Read the shared block X (tiles 0..T-1) from DRAM.
-    for (uint32_t t = 0; t < T; ++t) { noc_async_read_tile(t, in_acc, l1 + t * tile_bytes); }
-    noc_async_read_barrier();
-    // Write my copy to output tiles [my_index*T .. +T).
-    for (uint32_t t = 0; t < T; ++t) { noc_async_write_tile(my_index * T + t, out_acc, l1 + t * tile_bytes); }
-    noc_async_write_barrier();
+    for (uint32_t c = 0; c < num_chunks; ++c) {
+        cb_reserve_back(cb_in, chunk_tiles);
+        uint32_t w = get_write_ptr(cb_in);
+        const uint32_t base = c * chunk_tiles;
+        for (uint32_t i = 0; i < chunk_tiles; ++i) { noc_async_read_tile(base + i, x_acc, w + i * tile_bytes); }
+        noc_async_read_barrier();
+        cb_push_back(cb_in, chunk_tiles);
+    }
 }
 """
 
-# Mcast sender (one dedicated core, outside the worker rectangle): read X from DRAM once, then
-# broadcast it to the worker rectangle. Produces no output slice of its own.
-_MCAST_SENDER_KERNEL = r"""
-#include <cstdint>
+# ---- Injector (mcast): read each chunk once, broadcast it to the worker rectangle via the mcast_pipe
+# SenderPipe helper, feed own compute. Injector is a corner of the rect and broadcasts from the same
+# cb_in slot it read into (src==dst) so the pipe self-excludes (fan-out = the other 21 cores). ----
+_SENDER_KERNEL = r"""
+#include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/endpoints.h"
+#include "api/tensor/noc_traits.h"
+#include "hostdevcommon/common_values.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast_pipe.hpp"
+
+using namespace dataflow_kernel_lib;
 
 void kernel_main() {
-    uint32_t in_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_recv = get_arg_val<uint32_t>(1);
-    uint32_t rx_start_x = get_arg_val<uint32_t>(2);
-    uint32_t rx_start_y = get_arg_val<uint32_t>(3);
-    uint32_t rx_end_x = get_arg_val<uint32_t>(4);
-    uint32_t rx_end_y = get_arg_val<uint32_t>(5);
-    uint32_t sender_sem = get_semaphore(get_arg_val<uint32_t>(6));
-    uint32_t recv_sem = get_semaphore(get_arg_val<uint32_t>(7));
-    constexpr uint32_t T = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_in = 0;
-    constexpr auto in_args = TensorAccessorArgs<1>();
+    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
+    constexpr auto mc = McastArgs</*CT=*/1, /*RT=*/1>();  // mcast CT block at 1..; dest rect at RT 1..
+    constexpr uint32_t SCALARS = mc.next_compile_time_args_offset();
+    constexpr uint32_t chunk_tiles = get_compile_time_arg_val(SCALARS + 0);
+    constexpr uint32_t tile_bytes = get_compile_time_arg_val(SCALARS + 1);
+    constexpr uint32_t num_chunks = get_compile_time_arg_val(SCALARS + 2);
+    constexpr auto in_args = TensorAccessorArgs<SCALARS + 3>();
 
-    const uint32_t tile_bytes = get_tile_size(cb_in);
-    const auto in_acc = TensorAccessor(in_args, in_addr, tile_bytes);
-    const uint32_t l1 = get_write_ptr(cb_in);
-    const uint32_t block_bytes = T * tile_bytes;
+    const uint32_t x_addr = get_arg_val<uint32_t>(0);  // RT 1.. = dest rect, consumed by mc.sender()
+    constexpr uint32_t chunk_bytes = chunk_tiles * tile_bytes;
 
-    // Read the shared block X from DRAM once.
-    for (uint32_t t = 0; t < T; ++t) { noc_async_read_tile(t, in_acc, l1 + t * tile_bytes); }
-    noc_async_read_barrier();
+    Noc noc;
+    CircularBuffer cin(cb_in);
+    const auto in = TensorAccessor(in_args, x_addr);
+    auto pipe = mc.sender(noc);  // in_rect corner, PRE_HANDSHAKE flow control from the wire
 
-    volatile tt_l1_ptr uint32_t* sender_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sender_sem);
-    volatile tt_l1_ptr uint32_t* recv_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv_sem);
-
-    // Wait for every receiver to signal readiness, then reset the counter.
-    noc_semaphore_wait(sender_sem_ptr, num_recv);
-    noc_semaphore_set(sender_sem_ptr, 0);
-
-    // Multicast X to the worker rectangle (their identical cb_in L1 address), then the 'valid' flag.
-    uint64_t data_mcast = get_noc_multicast_addr(rx_start_x, rx_start_y, rx_end_x, rx_end_y, l1);
-    noc_async_write_multicast(l1, data_mcast, block_bytes, num_recv);
-    noc_semaphore_set(recv_sem_ptr, VALID);
-    uint64_t sem_mcast = get_noc_multicast_addr(rx_start_x, rx_start_y, rx_end_x, rx_end_y, recv_sem);
-    noc_semaphore_set_multicast(recv_sem, sem_mcast, num_recv);
-    noc_async_write_barrier();
+    for (uint32_t c = 0; c < num_chunks; ++c) {
+        cin.reserve_back(chunk_tiles);  // own slot free (compute drained an earlier chunk)
+        const uint32_t dst = cin.get_write_ptr();
+        const uint32_t base = c * chunk_tiles;
+        for (uint32_t i = 0; i < chunk_tiles; ++i) {
+            noc.async_read(in, cin, tile_bytes, {.page_id = base + i}, {.offset_bytes = i * tile_bytes});
+        }
+        noc.async_read_barrier();
+        if constexpr (mc.active) {
+            pipe.send(dst, dst, chunk_bytes);  // wait 21 acks, broadcast chunk (self excluded), signal
+        }
+        cin.push_back(chunk_tiles);  // hand the chunk to the injector's own compute
+    }
 }
 """
 
-# Mcast receiver (the other cores): ack readiness, wait for the broadcast, write out.
-_MCAST_RECEIVER_KERNEL = r"""
+# ---- Receiver (mcast): per chunk, ack (slot free) + wait for the broadcast via ReceiverPipe, feed compute. ----
+_RECEIVER_KERNEL = r"""
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/endpoints.h"
+#include "api/tensor/noc_traits.h"
+#include "hostdevcommon/common_values.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast_pipe.hpp"
+
+using namespace dataflow_kernel_lib;
+
+void kernel_main() {
+    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
+    constexpr auto mc = McastArgs</*CT=*/1, /*RT=*/0>();  // sender coords at RT 0..
+    constexpr uint32_t SCALARS = mc.next_compile_time_args_offset();
+    constexpr uint32_t chunk_tiles = get_compile_time_arg_val(SCALARS + 0);
+    constexpr uint32_t num_chunks = get_compile_time_arg_val(SCALARS + 1);
+
+    Noc noc;
+    CircularBuffer cin(cb_in);
+    auto pipe = mc.receiver(noc);
+
+    for (uint32_t c = 0; c < num_chunks; ++c) {
+        cin.reserve_back(chunk_tiles);  // slot free -> write_ptr is the landing address; ack must follow this
+        pipe.receive();                 // ack sender (slot free), wait VALID; chunk now in cb_in
+        cin.push_back(chunk_tiles);
+    }
+}
+"""
+
+# ---- Compute (shared by both variants, all cores): running tile-sum over the whole stream -> 1 tile. ----
+# The running sum lives in the fp32 DEST accumulator across the ENTIRE stream, folded in with
+# add_tiles(acc_to_dest) so the sum never round-trips through a bf16 Src register (16-bit data, exact
+# fp32 accumulation), packed to L1 ONCE at the end — a cheap stream of FPU adds, negligible next to the
+# multi-MB read, so it can't mask the read strategy.
+_COMPUTE_KERNEL = r"""
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/dataflow/circular_buffer.h"
+
+// TRUE fp32 accumulation with bf16 data: add_tiles(..., acc_to_dest) adds A+B INTO the fp32 DEST adder
+// without reading the running sum back through a Src register (which is what truncated the earlier
+// binary_dest_reuse path to bf16 and stalled it at ~256). We add in[t] + 0 -> DEST, so DEST accumulates
+// the whole bf16 stream exactly in fp32. The +0 operand is a zero tile built on-device (in[0]-in[0]),
+// so no extra input tensor is needed.
+void kernel_main() {
+    constexpr uint32_t chunk_tiles = get_compile_time_arg_val(0);
+    constexpr uint32_t num_chunks = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_in = 0, cb_zero = 2, cb_out = 16;
+
+    compute_kernel_hw_startup(cb_in, cb_out);
+
+    // Build a zero tile: cb_zero[0] = in[0] - in[0]. (Peek the first chunk; do not pop it — the
+    // accumulation loop below still consumes it.)
+    cb_wait_front(cb_in, chunk_tiles);
+    sub_tiles_init(cb_in, cb_in);
+    tile_regs_acquire();
+    sub_tiles(cb_in, cb_in, 0, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    cb_reserve_back(cb_zero, 1);
+    pack_tile(0, cb_zero);
+    cb_push_back(cb_zero, 1);
+    tile_regs_release();
+    cb_wait_front(cb_zero, 1);
+
+    // acc_to_dest=true => DEST += in[t] + 0, accumulating the whole stream in the fp32 DEST adder.
+    add_tiles_init(cb_in, cb_zero, /*acc_to_dest=*/true);
+    tile_regs_acquire();  // DEST starts zeroed; running sum stays here across the whole stream
+    for (uint32_t c = 0; c < num_chunks; ++c) {
+        if (c > 0) { cb_wait_front(cb_in, chunk_tiles); }  // chunk 0 is already fronted
+        for (uint32_t t = 0; t < chunk_tiles; ++t) {
+            add_tiles(cb_in, cb_zero, t, 0, 0);  // DEST += in[t] (+ 0)
+        }
+        cb_pop_front(cb_in, chunk_tiles);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    cb_reserve_back(cb_out, 1);
+    pack_tile(0, cb_out);
+    cb_push_back(cb_out, 1);
+    tile_regs_release();
+    cb_pop_front(cb_zero, 1);
+}
+"""
+
+# ---- Writer (shared, all cores): write this core's single running-sum tile to its output slot. ----
+_WRITER_KERNEL = r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
     uint32_t out_addr = get_arg_val<uint32_t>(0);
     uint32_t my_index = get_arg_val<uint32_t>(1);
-    uint32_t sender_x = get_arg_val<uint32_t>(2);
-    uint32_t sender_y = get_arg_val<uint32_t>(3);
-    uint32_t sender_sem = get_semaphore(get_arg_val<uint32_t>(4));
-    uint32_t recv_sem = get_semaphore(get_arg_val<uint32_t>(5));
-    constexpr uint32_t T = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_in = 0;
-    constexpr auto out_args = TensorAccessorArgs<1>();
+    constexpr uint32_t cb_out = 16;
+    constexpr auto out_args = TensorAccessorArgs<0>();
 
-    const uint32_t tile_bytes = get_tile_size(cb_in);
+    const uint32_t tile_bytes = get_tile_size(cb_out);
     const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
-    const uint32_t l1 = get_write_ptr(cb_in);
 
-    volatile tt_l1_ptr uint32_t* recv_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(recv_sem);
-    noc_semaphore_set(recv_sem_ptr, INVALID);
-
-    // Tell the sender I am ready (increment its counter), then wait for the broadcast to land.
-    uint64_t remote_sender = get_noc_addr(sender_x, sender_y, sender_sem);
-    noc_semaphore_inc(remote_sender, 1);
-    noc_semaphore_wait(recv_sem_ptr, VALID);
-
-    // X is now in my cb_in — write my copy out.
-    for (uint32_t t = 0; t < T; ++t) { noc_async_write_tile(my_index * T + t, out_acc, l1 + t * tile_bytes); }
+    cb_wait_front(cb_out, 1);
+    noc_async_write_tile(my_index, out_acc, get_read_ptr(cb_out));
     noc_async_write_barrier();
+    cb_pop_front(cb_out, 1);
 }
 """
 
 
-def _layout(device, n):
-    """N worker cores as a full rectangle at cols 1..cols, rows 0..rows-1; the sender sits at (0,0),
-    OUTSIDE the worker rectangle, so the multicast target is a clean rectangle. Returns
-    (sender, workers, rows, cols)."""
+def _worker_grid(device):
+    """A fixed 2 × grid_x rectangle of worker cores; injector = top-left (0,0), inside the grid."""
     grid = device.compute_with_storage_grid_size()
-    gx, gy = grid.x, grid.y
-    if n < 1 or n > (gx - 1) * gy:
-        raise ValueError(f"shared_input_reuse: num_cores must be in [1, {(gx-1)*gy}], got {n}")
-    cols = rows = 0
-    for c in range(min(n, gx - 1), 0, -1):  # widest full rectangle that tiles exactly
-        if n % c == 0 and (n // c) <= gy:
-            cols, rows = c, n // c
-            break
-    if cols == 0:
-        raise ValueError(f"shared_input_reuse: cannot tile {n} cores into a rectangle on this grid")
-    workers = [(x, y) for y in range(rows) for x in range(1, cols + 1)]
-    return (0, 0), workers, rows, cols
+    cols = grid.x
+    cores = [(x, y) for y in range(2) for x in range(cols)]  # row-major
+    return cores, 2, cols
 
 
 def _crs(cores):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
 
 
-def create_program_descriptor(x_in, output, *, variant, num_cores):
+def create_program_descriptor(x_in, output, *, variant, chunk_rows):
+    """`x_in` is the K head [S_kv, D] in DRAM; it is streamed in chunks of `chunk_rows` tile-rows
+    (= k_chunk/32) × (D/32) cols. Each core folds the whole stream into one output tile."""
     if variant not in VARIANTS:
         raise ValueError(f"shared_input_reuse: variant must be one of {VARIANTS}, got {variant!r}")
     device = x_in.device()
-    sender, workers, rows, cols = _layout(device, num_cores)
-    T = x_in.buffer_num_pages()
+    cores, rows, cols_grid = _worker_grid(device)
+    n = len(cores)
+
+    d_cols = list(x_in.shape)[1] // TILE  # head_dim in tiles
+    row_tiles = list(x_in.shape)[0] // TILE  # S_kv in tiles
+    if row_tiles % chunk_rows:
+        raise ValueError(f"shared_input_reuse: S_kv tiles {row_tiles} must be a multiple of chunk_rows {chunk_rows}")
+    chunk_tiles = chunk_rows * d_cols
+    num_chunks = row_tiles // chunk_rows
     tile_bytes = x_in.buffer_aligned_page_size()
-    worker_crs = _crs(workers)
+    all_crs = _crs(cores)
 
-    def _cb(core_ranges):
-        return ttnn.CBDescriptor(
-            total_size=T * tile_bytes,
-            core_ranges=core_ranges,
-            format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=CB_IN, data_format=x_in.dtype, page_size=tile_bytes)
-            ],
-        )
-
-    in_ct = ttnn.TensorAccessorArgs(x_in).get_compile_time_args()
-    out_ct = ttnn.TensorAccessorArgs(output).get_compile_time_args()
-    in_addr, out_addr = x_in.buffer_address(), output.buffer_address()
-
-    if variant == "per_core_dram":
-        rt = ttnn.RuntimeArgs()
-        for i, (cx, cy) in enumerate(workers):
-            rt[cx][cy] = [in_addr, out_addr, i]
-        kernel = ttnn.KernelDescriptor(
-            kernel_source=_PER_CORE_KERNEL,
-            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-            core_ranges=worker_crs,
-            compile_time_args=[T, *in_ct, *out_ct],
-            runtime_args=rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        )
-        return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[_cb(worker_crs)])
-
-    # mcast: sender at (0,0) broadcasts to the whole worker rectangle (cols 1..cols, rows 0..rows-1).
-    if num_cores < 2:
-        raise ValueError("shared_input_reuse: mcast needs num_cores >= 2")
-    all_crs = _crs([sender] + workers)
-    sender_phys = device.worker_core_from_logical_core(ttnn.CoreCoord(*sender))
-    rx_start = device.worker_core_from_logical_core(ttnn.CoreCoord(1, 0))
-    rx_end = device.worker_core_from_logical_core(ttnn.CoreCoord(cols, rows - 1))
-    num_recv = rows * cols
-
-    semaphores = [
-        ttnn.SemaphoreDescriptor(id=SEM_SENDER, core_ranges=all_crs, initial_value=0),
-        ttnn.SemaphoreDescriptor(id=SEM_RECV, core_ranges=all_crs, initial_value=0),
-    ]
-
-    # Sender reads X and broadcasts; it produces no output slice.
-    sender_rt = ttnn.RuntimeArgs()
-    sender_rt[sender[0]][sender[1]] = [
-        in_addr,
-        num_recv,
-        rx_start.x,
-        rx_start.y,
-        rx_end.x,
-        rx_end.y,
-        SEM_SENDER,
-        SEM_RECV,
-    ]
-    sender_kernel = ttnn.KernelDescriptor(
-        kernel_source=_MCAST_SENDER_KERNEL,
-        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-        core_ranges=_crs([sender]),
-        compile_time_args=[T, *in_ct],
-        runtime_args=sender_rt,
-        config=ttnn.ReaderConfigDescriptor(),
+    # Double-buffered: the reader / injector fetches chunk c+1 while compute sums chunk c, so the
+    # (cheap) tile-sum hides behind the fetch and the kernel stays read/mcast-bound.
+    cb_in = ttnn.CBDescriptor(
+        total_size=2 * chunk_tiles * tile_bytes,
+        core_ranges=all_crs,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_IN, data_format=x_in.dtype, page_size=tile_bytes)],
+    )
+    out_bytes = output.buffer_aligned_page_size()
+    cb_out = ttnn.CBDescriptor(
+        total_size=out_bytes,
+        core_ranges=all_crs,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=CB_OUT, data_format=output.dtype, page_size=out_bytes)
+        ],
+    )
+    # Scratch: a single zero tile (built on-device) used as the +0 operand of the acc_to_dest add.
+    cb_zero = ttnn.CBDescriptor(
+        total_size=tile_bytes,
+        core_ranges=all_crs,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=CB_ZERO, data_format=x_in.dtype, page_size=tile_bytes)
+        ],
     )
 
-    recv_rt = ttnn.RuntimeArgs()
-    for i, (cx, cy) in enumerate(workers):
-        recv_rt[cx][cy] = [out_addr, i, sender_phys.x, sender_phys.y, SEM_SENDER, SEM_RECV]
-    recv_kernel = ttnn.KernelDescriptor(
-        kernel_source=_MCAST_RECEIVER_KERNEL,
+    x_ct = ttnn.TensorAccessorArgs(x_in).get_compile_time_args()
+    out_ct = ttnn.TensorAccessorArgs(output).get_compile_time_args()
+    x_addr, out_addr = x_in.buffer_address(), output.buffer_address()
+
+    # Compute + writer are IDENTICAL across variants and all cores — only the read path differs.
+    compute_kernel = ttnn.KernelDescriptor(
+        kernel_source=_COMPUTE_KERNEL,
         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-        core_ranges=worker_crs,
-        compile_time_args=[T, *out_ct],
+        core_ranges=all_crs,
+        compile_time_args=[chunk_tiles, num_chunks],
+        config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi2),
+    )
+    writer_rt = ttnn.RuntimeArgs()
+    for i, (cx, cy) in enumerate(cores):
+        writer_rt[cx][cy] = [out_addr, i]
+    writer_kernel = ttnn.KernelDescriptor(
+        kernel_source=_WRITER_KERNEL,
+        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+        core_ranges=all_crs,
+        compile_time_args=[*out_ct],
+        runtime_args=writer_rt,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+
+    if variant == "per_core_dram":
+        reader_rt = ttnn.RuntimeArgs()
+        for cx, cy in cores:
+            reader_rt[cx][cy] = [x_addr]
+        reader_kernel = ttnn.KernelDescriptor(
+            kernel_source=_READER_KERNEL,
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+            core_ranges=all_crs,
+            compile_time_args=[chunk_tiles, num_chunks, *x_ct],
+            runtime_args=reader_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        return ttnn.ProgramDescriptor(
+            kernels=[reader_kernel, compute_kernel, writer_kernel], semaphores=[], cbs=[cb_in, cb_zero, cb_out]
+        )
+
+    # mcast: injector = cores[0] = (0,0), a corner of the 2xC rect; the mcast_pipe SenderPipe broadcasts
+    # to the rect and self-excludes (fan-out = the other 21). ttnn.Mcast2D emits the semaphores + the
+    # McastArgs wire (compile-time block + per-core runtime args) the kernels decode.
+    injector = cores[0]
+    receivers = cores[1:]
+    mc = ttnn.Mcast2D(device, all_crs, ttnn.CoreCoord(*injector), ttnn.McastConfig(handshake=True, base_sem_id=0))
+    semaphores = mc.owned_semaphores()
+
+    sender_ct = [CB_IN, *mc.compile_time_args(), chunk_tiles, tile_bytes, num_chunks, *x_ct]
+    sender_rt = ttnn.RuntimeArgs()
+    sender_rt[injector[0]][injector[1]] = [x_addr, *mc.runtime_args(ttnn.CoreCoord(*injector))]
+    sender_kernel = ttnn.KernelDescriptor(
+        kernel_source=_SENDER_KERNEL,
+        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+        core_ranges=_crs([injector]),
+        compile_time_args=sender_ct,
+        runtime_args=sender_rt,
+        config=ttnn.ReaderConfigDescriptor(),  # NCRISC (the shared writer runs on BRISC — no conflict)
+    )
+
+    recv_ct = [CB_IN, *mc.compile_time_args(), chunk_tiles, num_chunks]
+    recv_rt = ttnn.RuntimeArgs()
+    for cx, cy in receivers:
+        recv_rt[cx][cy] = list(mc.runtime_args(ttnn.CoreCoord(cx, cy)))
+    receiver_kernel = ttnn.KernelDescriptor(
+        kernel_source=_RECEIVER_KERNEL,
+        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+        core_ranges=_crs(receivers),
+        compile_time_args=recv_ct,
         runtime_args=recv_rt,
         config=ttnn.ReaderConfigDescriptor(),
     )
-    return ttnn.ProgramDescriptor(kernels=[sender_kernel, recv_kernel], semaphores=semaphores, cbs=[_cb(all_crs)])
+    return ttnn.ProgramDescriptor(
+        kernels=[sender_kernel, receiver_kernel, compute_kernel, writer_kernel],
+        semaphores=semaphores,
+        cbs=[cb_in, cb_zero, cb_out],
+    )
 
 
-def shared_input_reuse(x_in, output, *, variant="mcast", num_cores):
-    """N worker cores (a 2D rectangle) each get the shared block `x_in` and write it to their output
-    slice; for `mcast` a dedicated sender core reads `x_in` once and broadcasts it. `output` must hold
-    num_cores copies. Output is num_cores copies of x_in for both variants; only how the workers
-    obtain x_in differs. The sender writes no output — its slice does not exist."""
-    descriptor = create_program_descriptor(x_in, output, variant=variant, num_cores=num_cores)
+def shared_input_reuse(x_in, output, *, variant="mcast", chunk_rows):
+    """A 2×grid_x rectangle of cores each fold the shared K stream `x_in` into one output tile; `mcast`
+    reads each chunk once on the top-left injector and broadcasts it. `output` holds one tile per core.
+    Output is the identical (correct) running tile-sum on every core for both variants; only how each
+    core obtains the stream differs."""
+    descriptor = create_program_descriptor(x_in, output, variant=variant, chunk_rows=chunk_rows)
     return ttnn.generic_op([x_in, output], descriptor)
