@@ -42,6 +42,49 @@ constexpr std::uint32_t REQUANT_REPLAY_LEN = 4;
 constexpr std::uint32_t DEQUANT_REPLAY_SLOT = REQUANT_REPLAY_SLOT + REQUANT_REPLAY_LEN;
 constexpr std::uint32_t DEQUANT_REPLAY_LEN = 5;
 
+// Int8 L1 pack path.
+//
+// FP32_TO_INT8 rounding cannot be used here: it produces a *sign-magnitude*
+// result whose magnitude is only 7 bits, so it saturates at +/-127 and can
+// never represent -128 (both -127 and -128 collapse to magnitude 127). It also
+// leaves negatives in sign-magnitude form.
+//
+// Int8 output is instead packed through the *UInt8* packer path (see the
+// c_dtype == INT8 override in binary_ng_program_factory.cpp), which reads the low
+// byte of the dest word unsigned and passes it straight through (saturating to
+// [0, 255]). So the SFPU only has to deposit the exact 2's-complement byte in the
+// low 8 bits. We do that with an offset-128 (excess-128) encoding, which is
+// uniformly correct across the full [-128, 127] range including -128 and
+// saturation at both ends, with no per-lane predication:
+//   1. u = FP32_TO_UINT8(v + 128)   // u in [0, 255], saturates both ends
+//   2. b = u ^ 0x80                 // excess-128 -> 2's-complement byte
+// The byte is stored via INT32_2S_COMP (same store mode as the uint8 path); the
+// UInt8 packer then emits b verbatim.
+//
+// The body is emitted inline (not via the replay buffer): the shared 32-entry
+// replay buffer has no room left after the quant/requant/dequant slots.
+//
+// FP32 immediate added by SFPADDI: 128.0f = 0x43000000, so imm16 = 0x4300.
+constexpr std::uint32_t INT8_OFFSET_128_IMM16 = 0x4300u;
+// Loaded once by quant_init/requant_init into LREG4: flips bit 7 (excess-128 -> 2's-comp).
+constexpr std::uint32_t INT8_SIGN_MASK = 0x00000080u;
+
+// Int8 L1 input path (dequant / requant reading an int8 tensor).
+//
+// Int8 input is read through the *UInt8* unpacker (see the a_dtype == INT8
+// override in binary_ng_program_factory.cpp), which zero-extends the raw byte
+// into DST, so a lane holds u = the unsigned value of the int8's 2's-complement
+// bit pattern (u in [0, 255]). The native Int8 unpacker instead widens into a
+// form the INT32->FP32 cast mishandles for negatives.
+//
+// XOR-ing that byte with 0x80 recovers the excess-128 value e = s + 128, where s
+// is the true signed value: for u < 128, u ^ 0x80 = u + 128 = s + 128; for
+// u >= 128 (s = u - 256), u ^ 0x80 = u - 128 = s + 128. The SFPU then casts e to
+// fp32 and runs the normal formula; the constant +128 term is cancelled on the
+// host by folding -128 into the zero point (dequant) / by an extra -128 * scale
+// term in the zero-point constant (requant). LREG4 (0x80) is loaded by the init.
+inline void _int8_input_unbias_() { TTI_SFPXOR(0, p_sfpu::LREG4, p_sfpu::LREG0, 0); }
+
 // Configure the SFPU "dest += 2" addr_mod slot. With math::set_addr_mod_base()
 // active, the SFPU addr_mod field "2" indexes real config slot ADDR_MOD_6,
 // so writing this slot is what the per-iteration SFPSTOREs below pick up
@@ -111,9 +154,10 @@ inline void calculate_quant_int32(const uint dst_index_in0, const uint dst_index
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void calculate_requant_int32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // Operand A is input to requant (int32, sign-magnitude or 2's complement bits).
+    // Operand A is input to requant (int32, sign-magnitude or 2's complement bits;
+    // or, when INT8_INPUT, a UInt8-unpacked int8 byte - see _int8_input_unbias_).
     // Operand B is scaling factor (fp32).
     // LREG2 holds the zero-point constant (fp32) loaded by _init_requant_int32_.
     // Output is int32 scaled to int8 range.
@@ -127,8 +171,11 @@ inline void calculate_requant_int32(const uint dst_index_in0, const uint dst_ind
     // first call here.
     constexpr std::uint32_t dst_tile_size = 64;
 
+    // Int8 input arrives via the UInt8 unpacker as a plain unsigned byte in DST,
+    // so load/store as 2's-complement (matching the uint8 input path) rather than
+    // the caller's int32 sign-magnitude representation.
     constexpr InstrModLoadStore int_mode =
-        SIGN_MAGNITUDE_FORMAT ? InstrModLoadStore::INT32 : InstrModLoadStore::INT32_2S_COMP;
+        (SIGN_MAGNITUDE_FORMAT && !INT8_INPUT) ? InstrModLoadStore::INT32 : InstrModLoadStore::INT32_2S_COMP;
 
     const std::uint32_t in0_off = dst_index_in0 * dst_tile_size;
     const std::uint32_t in1_off = dst_index_in1 * dst_tile_size;
@@ -142,14 +189,96 @@ inline void calculate_requant_int32(const uint dst_index_in0, const uint dst_ind
     for (int d = 0; d < ITERATIONS; d++) {
         TT_SFPLOAD(p_sfpu::LREG0, int_mode, ADDR_MOD_3, in0_off);  // operand A (int32 -> sign-magn LREG0)
         TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_3, in1_off);  // operand B (fp32 scaler)
-        lltt::replay(REQUANT_REPLAY_SLOT, REQUANT_REPLAY_LEN);                    // CAST + MAD + SFPNOP + STOCH_RND
+        if constexpr (INT8_INPUT) {
+            _int8_input_unbias_();  // byte ^ 0x80 -> excess-128 (before the recorded CAST)
+        }
+        lltt::replay(REQUANT_REPLAY_SLOT, REQUANT_REPLAY_LEN);      // CAST + MAD + SFPNOP + STOCH_RND
         TT_SFPSTORE(p_sfpu::LREG0, int_mode, ADDR_MOD_2, out_off);  // store (sign-magn -> int_mode bits) + dst_reg += 2
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
+// Emit the offset-128 -> 2's-complement byte fixup on LREG0 (see the header
+// comment above). On entry LREG0 holds the fp32 value to quantize; on exit the
+// low 8 bits of LREG0 hold the 2's-complement int8 byte, ready for an
+// INT32_2S_COMP store into a UInt8-packed output. LREG4 holds 0x80.
+inline void _int8_pack_fixup_() {
+    TTI_SFPADDI(INT8_OFFSET_128_IMM16, p_sfpu::LREG0, 0);  // v += 128.0
+    TTI_SFPNOP;                                            // SFPADDI write latency
+    // Lower clamp: FP32_TO_UINT8 returns the *magnitude* of a negative input
+    // rather than 0, so values below -128 (v + 128 < 0) would wrap. Force those
+    // lanes to 0.0 so they saturate to -128. The upper bound is handled by
+    // FP32_TO_UINT8 itself (magnitude > 255 -> 255 -> 127).
+    TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);  // lanes where v + 128 < 0
+    TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);                // v = 0.0
+    TTI_SFPENCC(0, 0, 0, 0);
+    TTI_SFPNOP;  // SFPMOV write latency
+    TTI_SFP_STOCH_RND(
+        sfpi::SFPSTOCHRND_RND_EVEN,
+        0 /*imm8*/,
+        p_sfpu::LCONST_0,
+        p_sfpu::LREG0,
+        p_sfpu::LREG0,
+        sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);       // u = round(v + 128) in [0, 255]
+    TTI_SFPNOP;                                      // STOCH_RND write latency
+    TTI_SFPXOR(0, p_sfpu::LREG4, p_sfpu::LREG0, 0);  // b = u ^ 0x80 (excess-128 -> 2's-comp byte)
+}
+
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+inline void calculate_quant_int32_int8_pack(
+    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    // Same operands as calculate_quant_int32; output is crafted for Int8 L1 pack.
+    // quant_init<DataFormat::Int8> must run first (loads LREG2 zero point + LREG3/LREG4 masks).
+    constexpr std::uint32_t dst_tile_size = 64;
+
+    const std::uint32_t in0_off = dst_index_in0 * dst_tile_size;
+    const std::uint32_t in1_off = dst_index_in1 * dst_tile_size;
+    const std::uint32_t out_off = dst_index_out * dst_tile_size;
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_3, in0_off);             // operand A (fp32)
+        TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_3, in1_off);             // operand B (fp32 scaler)
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG0, 0 /*mod1*/);  // v = A*B + zp
+        TTI_SFPNOP;                                                                          // SFPMAD write latency
+        _int8_pack_fixup_();
+        // Byte lands in the low 8 bits; UInt8 packer passes it through (see header).
+        TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32_2S_COMP, ADDR_MOD_2, out_off);
+    }
+}
+
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool INT8_INPUT = false>
+inline void calculate_requant_int32_int8_pack(
+    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    // Same operands as calculate_requant_int32; output is crafted for Int8 L1 pack.
+    // When INT8_INPUT, operand A is a UInt8-unpacked int8 byte (see _int8_input_unbias_).
+    constexpr std::uint32_t dst_tile_size = 64;
+
+    constexpr InstrModLoadStore int_mode = InstrModLoadStore::INT32_2S_COMP;
+
+    const std::uint32_t in0_off = dst_index_in0 * dst_tile_size;
+    const std::uint32_t in1_off = dst_index_in1 * dst_tile_size;
+    const std::uint32_t out_off = dst_index_out * dst_tile_size;
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        TT_SFPLOAD(p_sfpu::LREG0, int_mode, ADDR_MOD_3, in0_off);                 // operand A (int32 -> fp bits)
+        TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_3, in1_off);  // operand B (fp32 scaler)
+        if constexpr (INT8_INPUT) {
+            _int8_input_unbias_();  // byte ^ 0x80 -> excess-128 (before the CAST)
+        }
+        TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPCAST_MOD1_INT32_TO_FP32_RNE);     // int32 -> fp32
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG0, 0 /*mod1*/);  // v = A*B + zp
+        TTI_SFPNOP;                                                                          // SFPMAD write latency
+        _int8_pack_fixup_();
+        // Byte lands in the low 8 bits; UInt8 packer passes it through (see header).
+        TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32_2S_COMP, ADDR_MOD_2, out_off);
+    }
+}
+
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void calculate_dequant_int32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // Operand A[LREG0] is input to dequant (int32, sign-magnitude or 2's complement bits).
+    // Operand A[LREG0] is input to dequant (int32, sign-magnitude or 2's complement bits;
+    // or, when INT8_INPUT, a UInt8-unpacked int8 byte - see _int8_input_unbias_).
     // Operand B[LREG1] is scaling factor (fp32).
     // LREG2 holds the (negated) zero-point constant loaded by _init_dequant_int32_;
     // i.e. the formula computed is (A + LREG2) * B, which is (A - zero_point) * B
@@ -164,8 +293,11 @@ inline void calculate_dequant_int32(const uint dst_index_in0, const uint dst_ind
     // first call here.
     constexpr std::uint32_t dst_tile_size = 64;
 
+    // Int8 input arrives via the UInt8 unpacker as a plain unsigned byte in DST,
+    // so load as 2's-complement (matching the uint8 input path) rather than the
+    // caller's int32 sign-magnitude representation.
     constexpr InstrModLoadStore in_mode =
-        SIGN_MAGNITUDE_FORMAT ? InstrModLoadStore::INT32 : InstrModLoadStore::INT32_2S_COMP;
+        (SIGN_MAGNITUDE_FORMAT && !INT8_INPUT) ? InstrModLoadStore::INT32 : InstrModLoadStore::INT32_2S_COMP;
 
     const std::uint32_t in0_off = dst_index_in0 * dst_tile_size;
     const std::uint32_t in1_off = dst_index_in1 * dst_tile_size;
@@ -178,6 +310,9 @@ inline void calculate_dequant_int32(const uint dst_index_in0, const uint dst_ind
     for (int d = 0; d < ITERATIONS; d++) {
         TT_SFPLOAD(p_sfpu::LREG0, in_mode, ADDR_MOD_3, in0_off);  // operand A (int32 -> sign-magn LREG0)
         TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_3, in1_off);   // operand B (fp32 scaler)
+        if constexpr (INT8_INPUT) {
+            _int8_input_unbias_();  // byte ^ 0x80 -> excess-128 (before the recorded CAST)
+        }
         lltt::replay(DEQUANT_REPLAY_SLOT, DEQUANT_REPLAY_LEN);                     // CAST + ADD + SFPNOP + MUL + SFPNOP
         TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_2, out_off);  // store fp32 + dst_reg += 2
     }
@@ -189,22 +324,15 @@ template <
     DataFormat OUTPUT_FORMAT = DataFormat::Int32>
 void quant_init(const uint zero_point) {
     static_assert(
-        OUTPUT_FORMAT == DataFormat::Int32 || OUTPUT_FORMAT == DataFormat::UInt8,
-        "quant_init OUTPUT_FORMAT must be Int32 or UInt8");
-    // One-time setup for calculate_quant:
-    //   1. load the fp32 zero-point constant into LREG2;
-    //   2. program ADDR_MOD_6 with dest+=2 for the per-iteration SFPSTORE;
-    //   3. record the register-only compute body into the SFPU replay buffer
-    //      under QUANT_REPLAY_SLOT (NoExec - we don't want to issue SFPMAD/
-    //      STOCH_RND against undefined LREG0/LREG1 contents at record time).
-    // Subsequent _quant_int32_ calls replay the recorded body, shrinking the
-    // unrolled binary from ~ITERATIONS*REPLAY_LEN body instructions down to
-    // one replay invocation per iteration.
-    //
-    // The recorded body is the same for both SIGN_MAGNITUDE_FORMAT variants
-    // (the int32 in/out format conversion is done by SFPLOAD/SFPSTORE
-    // instr_mod0 outside the replay window).
+        OUTPUT_FORMAT == DataFormat::Int32 || OUTPUT_FORMAT == DataFormat::UInt8 || OUTPUT_FORMAT == DataFormat::Int8,
+        "quant_init OUTPUT_FORMAT must be Int32, UInt8, or Int8");
     _sfpu_load_imm32_(p_sfpu::LREG2, zero_point);
+    if constexpr (OUTPUT_FORMAT == DataFormat::Int8) {
+        // 0x80 used by _int8_pack_fixup_ (inline body, no replay recording).
+        _sfpu_load_imm32_(p_sfpu::LREG4, INT8_SIGN_MASK);
+        _quant_kernels_configure_dest_incr_addrmod_();
+        return;
+    }
     _quant_kernels_configure_dest_incr_addrmod_();
 
     lltt::record<lltt::NoExec>(QUANT_REPLAY_SLOT, QUANT_REPLAY_LEN);
@@ -244,19 +372,23 @@ void quant_init(const uint zero_point) {
 template <
     bool APPROXIMATION_MODE /*unused*/,
     bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false,
-    DataFormat OUTPUT_FORMAT = DataFormat::Int32>
+    DataFormat OUTPUT_FORMAT = DataFormat::Int32,
+    bool INT8_INPUT = false>
 void requant_init(const uint zero_point) {
     static_assert(
-        OUTPUT_FORMAT == DataFormat::Int32 || OUTPUT_FORMAT == DataFormat::UInt8,
-        "requant_init OUTPUT_FORMAT must be Int32 or UInt8");
-    // One-time setup for calculate_requant; see quant_init for the
-    // record/replay rationale. Loads the zero point into LREG2, programs
-    // ADDR_MOD_6 with dest+=2, then records the register-only compute into
-    // REQUANT_REPLAY_SLOT (NoExec).
-    //
-    // The recorded body is identical for both SIGN_MAGNITUDE_FORMAT variants;
-    // the int32 in/out conversion happens in SFPLOAD/SFPSTORE instr_mod0.
+        OUTPUT_FORMAT == DataFormat::Int32 || OUTPUT_FORMAT == DataFormat::UInt8 || OUTPUT_FORMAT == DataFormat::Int8,
+        "requant_init OUTPUT_FORMAT must be Int32, UInt8, or Int8");
     _sfpu_load_imm32_(p_sfpu::LREG2, zero_point);
+    if constexpr (INT8_INPUT || OUTPUT_FORMAT == DataFormat::Int8) {
+        // 0x80 = INT8_SIGN_MASK, used by _int8_input_unbias_ (int8 input) and/or
+        // _int8_pack_fixup_ (int8 output). Both live in LREG4 with the same value.
+        _sfpu_load_imm32_(p_sfpu::LREG4, INT8_SIGN_MASK);
+    }
+    if constexpr (OUTPUT_FORMAT == DataFormat::Int8) {
+        // int8 output uses the inline pack path (no replay recording).
+        _quant_kernels_configure_dest_incr_addrmod_();
+        return;
+    }
     _quant_kernels_configure_dest_incr_addrmod_();
 
     lltt::record<lltt::NoExec>(REQUANT_REPLAY_SLOT, REQUANT_REPLAY_LEN);
@@ -293,7 +425,7 @@ void requant_init(const uint zero_point) {
     }
 }
 
-template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false>
+template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false, bool INT8_INPUT = false>
 void dequant_init(const uint zero_point) {
     // One-time setup for calculate_dequant; see quant_init for the
     // record/replay rationale. The caller passes -zero_point (so the
@@ -302,6 +434,10 @@ void dequant_init(const uint zero_point) {
     // The recorded body is identical for both SIGN_MAGNITUDE_FORMAT variants;
     // the int32 input conversion happens in SFPLOAD's instr_mod0.
     _sfpu_load_imm32_(p_sfpu::LREG2, zero_point);
+    if constexpr (INT8_INPUT) {
+        // 0x80 used by _int8_input_unbias_ (int8 input read via UInt8 unpacker).
+        _sfpu_load_imm32_(p_sfpu::LREG4, INT8_SIGN_MASK);
+    }
     _quant_kernels_configure_dest_incr_addrmod_();
 
     lltt::record<lltt::NoExec>(DEQUANT_REPLAY_SLOT, DEQUANT_REPLAY_LEN);
