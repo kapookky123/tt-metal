@@ -42,6 +42,12 @@ jobs:
             groups: "bh-subtorus-sc20"
           - name: "bh-blitz-decode"
             groups: "bh-blitz-decode"
+          # Long-running ring-mapping stress group (own shard + extended step timeout). The 20/24/28/36-stage
+          # rings exercise the topology-mapper's general-SAT fallback; a single solve can reach ~90s and the
+          # group carries an internal 30-min per-op timeout (TT_METAL_OPERATION_TIMEOUT_SECONDS=1800).
+          - name: "bh-ring-stress"
+            groups: "bh-ring-stress"
+            timeout: 90
     container:
       image: ${{ inputs.docker-image || 'docker-image-unresolved!' }}
       env:
@@ -73,7 +79,7 @@ jobs:
           wheel-artifact-name: ${{ inputs.wheel-artifact-name }}
           hang-detection-timeout: 20.0
       - name: Run fabric cpu-only unit tests (${{ matrix.shard.name }})
-        timeout-minutes: ${{ inputs.timeout }}
+        timeout-minutes: ${{ matrix.shard.timeout || inputs.timeout }}
         run: |
           # Keep commands in tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh (also runnable locally).
           for g in ${{ matrix.shard.groups }}; do
