@@ -64,9 +64,15 @@ def chunk_gated_delta_rule_seq_adapter(
     device=None,
     cached_masks=None,
     valid_len=None,
+    token_major=False,  # opt in to the token-major writer output ([B,T,H*V]); caller handles that shape
 ):
     """Drop-in replacement for chunk_gated_delta_rule_ttnn that runs the C++
     chunk-parallel `gated_delta_attn_seq` kernel.
+
+    When ``token_major`` (opt-in per caller), the scan writer emits a token-major ``[B,T,H*V]``
+    output and this returns it AS-IS (no head->token permute); the caller then runs the per-head
+    RMS on that layout. Default (legacy) returns ``[B,T,H,V]`` — kept for callers (e.g. the
+    experimental ttnn_gated_deltanet path) that cannot consume ``[B,T,H*V]``.
 
     Same interface ([B,T,H,*] inputs, returns (o [B,T,H,V], new_state [B,H,K,V])).
     Internally L2-norms q/k (matching the bf16 chunk path), converts to the seq
@@ -128,13 +134,21 @@ def chunk_gated_delta_rule_seq_adapter(
         mesh_device=device,
         cached_masks=cached_masks,
         valid_len=valid_len,
+        num_v_heads=H if token_major else None,
+        token_major=token_major,
     )
 
-    # o [BH,T,V] -> [B,T,H,V]
-    o = ttnn.to_layout(o_bh, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM)
-    o = ttnn.reshape(o, [B, H, T, V])
-    o = ttnn.permute(o, (0, 2, 1, 3))  # [B,T,H,V]
-    o = ttnn.to_layout(o, ttnn.TILE_LAYOUT, memory_config=_DRAM)
+    if token_major:
+        # Token-major writer already produced [B, T, H*V]. Hand it back AS-IS — the consumer
+        # (gdn/tp.py gate_norm) runs a composed per-head RMS directly on this layout, so there is
+        # no [B,T,H,V] reshape at all (that reshape is a costly tile-crossing relayout).
+        o = o_bh
+    else:
+        # o [BH,T,V] -> [B,T,H,V]
+        o = ttnn.to_layout(o_bh, ttnn.ROW_MAJOR_LAYOUT, memory_config=_DRAM)
+        o = ttnn.reshape(o, [B, H, T, V])
+        o = ttnn.permute(o, (0, 2, 1, 3))  # [B,T,H,V]
+        o = ttnn.to_layout(o, ttnn.TILE_LAYOUT, memory_config=_DRAM)
 
     # final_state [BH,K,V] -> [B,H,K,V] bf16 (matches recurrent_state)
     new_state = ttnn.reshape(final_state, [B, H, K, V])
@@ -315,6 +329,8 @@ def chunk_gated_delta_rule_seq(
     mesh_device=None,
     cached_masks=None,
     valid_len=None,
+    num_v_heads=None,  # H (v-heads per batch); required for the token-major writer
+    token_major=False,  # emit token-major [B,T,H*V] from the writer (caller handles the per-head RMS)
 ):
     """Chunked gated delta rule using the C++ sequential scan kernel (Path A).
 
@@ -534,9 +550,11 @@ def chunk_gated_delta_rule_seq(
     dl_exp_3d = ttnn.exp(ttnn.clip(decay_last_raw, min=-20.0, max=0.0), memory_config=_cmc)
     dl_exp_4d = ttnn.reshape(
         ttnn.to_layout(
-            ttnn.typecast(dl_exp_3d, ttnn.float32, memory_config=_cmc)
-            if dl_exp_3d.dtype != ttnn.float32
-            else dl_exp_3d,
+            (
+                ttnn.typecast(dl_exp_3d, ttnn.float32, memory_config=_cmc)
+                if dl_exp_3d.dtype != ttnn.float32
+                else dl_exp_3d
+            ),
             ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         ),
@@ -601,6 +619,10 @@ def chunk_gated_delta_rule_seq(
         )
 
     # ---- C++ sequential scan kernel (Path A) ----
+    # Token-major output: when enabled (and H known), the writer scatters heads straight into a
+    # token-major [B, T, H*V] tensor (folds the core.out permute). Requires num_v_heads (H) and
+    # seq_len (T). Off -> legacy head-major [BH, NC, C, Dv] + the relayout chain below.
+    _tm = bool(token_major and num_v_heads)
     out_4d, final_state = ttnn.transformer.gated_delta_attn_seq(
         L_unit_4d,
         v_beta_sc_4d,
@@ -611,8 +633,16 @@ def chunk_gated_delta_rule_seq(
         dl_exp_4d,
         L_inv_4d,
         initial_state=S0_tt,
+        token_major_output=_tm,
+        num_v_heads=int(num_v_heads) if _tm else 0,
+        seq_len=int(T) if _tm else 0,
     )
     ttnn.deallocate(L_inv_4d)
+
+    if _tm:
+        # Writer already emitted token-major [B, T, H*V] (sliced to T, no padding tail). Hand the
+        # raw tensor back; the adapter returns it as-is. No relayout here.
+        return out_4d, final_state
 
     out_4d = ttnn.to_layout(
         ttnn.typecast(out_4d, ttnn.float32, memory_config=None) if out_4d.dtype != ttnn.float32 else out_4d,
